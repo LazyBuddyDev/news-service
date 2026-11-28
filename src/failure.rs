@@ -74,3 +74,20 @@ impl fmt::Display for DataError {
 }
 
 impl Error for DataError {}
+
+/// Safe source frames describe error propagation boundaries, not native backtraces.
+#[track_caller]
+pub(crate) fn diagnostic(
+    stage: &'static str,
+    detail: String,
+    function: &'static str,
+) -> serde_json::Value {
+    let location = std::panic::Location::caller();
+    let file = location
+        .file()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("unknown");
+    serde_json::json!({"event":"news_failure","stage":stage,"detail":detail,
+        "stack_origin":"error_boundary", "stack":[{"file":file,"function":function,"line":location.line()}]})
+}

@@ -42,3 +42,9 @@ stdin每行一个UTF-8 JSON对象，stdout仅写对应回复，不混入日志�
 ## Connection mode
 
 News package 0.1.1 accepts the child-process environment variable `LAZYBUDDY_NEWS_DIRECT=1` to explicitly disable all proxies. Otherwise the HTTP client follows proxy environment variables and the current Windows user system proxy. The desktop host persists its own switch and restarts only its news connection when changed; no system proxy settings are modified.
+
+## 错误诊断
+
+来源失败的`error.diagnostic`、状态读取失败的`error.diagnostic`及缓存保存警告的顶层`diagnostic`提供脱敏`event`、`stage`、`detail`和`stack`。`stack_origin: error_boundary`表示源码错误捕获边界，帧仅含文件名、函数和行号，不冒充原生完整回溯；不返回原始异常文本、路径、请求URL或响应正文。服务不自行落盘日志，由客户端消费诊断。原有错误码及来源`detail`保留。
+
+读取成功缓存时要求`stories`为数组，新闻项`title`和`url`为字符串；损坏结构返回`state_unreadable`及`validate_state`诊断，保留原文件并拒绝写入，避免无效缓存进入客户端渲染。旧缓存无需新增时间字段即可读取。

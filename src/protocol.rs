@@ -74,12 +74,21 @@ pub fn handle(client: &ureq::Agent, input: &[u8]) -> Value {
 }
 
 fn source_failure(id: &str, error: &feeds::FetchError) -> Value {
-    json!({"id":id,"ok":false,"error":{"code":"source_failed","detail":error.to_string()}})
+    json!({"id":id,"ok":false,"error":{"code":"source_failed","detail":error.to_string(),"diagnostic":error.diagnostic()}})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_failure_reports_safe_stack() {
+        let error = crate::feeds::test_parse_failure();
+        let reply = source_failure("fixture", &error);
+        assert_eq!(reply["error"]["diagnostic"]["stage"], "parse");
+        assert_eq!(reply["error"]["diagnostic"]["stack"][0]["file"], "feeds.rs");
+        assert!(!reply.to_string().contains("secret"));
+    }
 
     #[test]
     fn catalog_is_independent_and_has_stable_unique_ids() {

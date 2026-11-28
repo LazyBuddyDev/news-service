@@ -671,11 +671,18 @@ fn connection_client(direct: bool) -> Agent {
 pub struct FetchError {
     stage: &'static str,
     cause: Box<dyn Error>,
+    diagnostic: serde_json::Value,
 }
 
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "stage={} {}", self.stage, Detail(self.cause.as_ref()))
+    }
+}
+
+impl FetchError {
+    pub(crate) fn diagnostic(&self) -> &serde_json::Value {
+        &self.diagnostic
     }
 }
 
@@ -685,8 +692,19 @@ impl Error for FetchError {
     }
 }
 
+#[track_caller]
 fn at_stage(stage: &'static str) -> impl FnOnce(Box<dyn Error>) -> FetchError {
-    move |cause| FetchError { stage, cause }
+    let location = std::panic::Location::caller();
+    move |cause| {
+        let mut diagnostic =
+            crate::failure::diagnostic(stage, Detail(cause.as_ref()).to_string(), "feeds::fetch");
+        diagnostic["stack"][0]["line"] = serde_json::json!(location.line());
+        FetchError {
+            stage,
+            cause,
+            diagnostic,
+        }
+    }
 }
 
 pub fn fetch(client: &Agent, index: usize) -> Result<Vec<Story>, FetchError> {
@@ -1265,4 +1283,13 @@ mod diagnostic_tests {
         assert!(detail.contains("kind=json"));
         assert!(!detail.contains("secret"));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_parse_failure() -> FetchError {
+    at_stage("parse")(
+        serde_json::from_str::<serde_json::Value>("secret response")
+            .unwrap_err()
+            .into(),
+    )
 }

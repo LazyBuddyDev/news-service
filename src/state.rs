@@ -51,10 +51,24 @@ struct Saved {
     cache: BTreeMap<String, Value>,
 }
 
+impl Saved {
+    fn valid(&self) -> bool {
+        self.preferences.valid()
+            && self.cache.values().all(|row| {
+                row["stories"].as_array().is_some_and(|stories| {
+                    stories
+                        .iter()
+                        .all(|story| story["title"].is_string() && story["url"].is_string())
+                })
+            })
+    }
+}
+
 pub struct Service {
     path: Option<PathBuf>,
     saved: Saved,
     valid: bool,
+    diagnostic: Option<Value>,
 }
 impl Service {
     pub fn new(path: Option<PathBuf>) -> Self {
@@ -62,6 +76,7 @@ impl Service {
             path,
             saved: Saved::default(),
             valid: true,
+            diagnostic: None,
         };
         if let Some(path) = &service.path {
             let read = fs::metadata(path).and_then(|metadata| {
@@ -73,13 +88,35 @@ impl Service {
             });
             match read {
                 Ok(bytes) => match serde_json::from_slice::<Saved>(&bytes) {
-                    Ok(saved) if bytes.len() <= 8 * 1024 * 1024 && saved.preferences.valid() => {
+                    Ok(saved) if bytes.len() <= 8 * 1024 * 1024 && saved.valid() => {
                         service.saved = saved
                     }
-                    _ => service.valid = false,
+                    Ok(_) => {
+                        service.valid = false;
+                        service.diagnostic = Some(crate::failure::diagnostic(
+                            "validate_state",
+                            "kind=invalid_state".into(),
+                            "state::Service::new",
+                        ));
+                    }
+                    Err(error) => {
+                        service.valid = false;
+                        service.diagnostic = Some(crate::failure::diagnostic(
+                            "parse_state",
+                            crate::failure::Detail(&error).to_string(),
+                            "state::Service::new",
+                        ));
+                    }
                 },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => service.valid = false,
+                Err(error) => {
+                    service.valid = false;
+                    service.diagnostic = Some(crate::failure::diagnostic(
+                        "read_state",
+                        crate::failure::Detail(&error).to_string(),
+                        "state::Service::new",
+                    ));
+                }
             }
         }
         service
@@ -130,16 +167,24 @@ impl Service {
     }
 
     pub fn handle(&mut self, client: &ureq::Agent, bytes: &[u8]) -> Value {
+        if bytes.len() > protocol::MAX_REQUEST_BYTES {
+            return protocol::handle(client, bytes);
+        }
         let request = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
         let id = request["id"].as_str().unwrap_or("");
-        let error = |code: &str| json!({"version":1,"id":id,"ok":false,"error":{"code":code}});
+        let error = |code: &str| {
+            let mut reply = json!({"version":1,"id":id,"ok":false,"error":{"code":code}});
+            if code == "state_unreadable" {
+                reply["error"]["diagnostic"] = json!(self.diagnostic);
+            }
+            reply
+        };
         let method = request["method"].as_str().unwrap_or("");
         if method == "fetch" && !self.valid {
             return error("state_unreadable");
         }
         if matches!(method, "state" | "preferences" | "configure") {
-            if bytes.len() > protocol::MAX_REQUEST_BYTES
-                || request["version"] != 1
+            if !request["version"].is_u64()
                 || !request["id"].is_string()
                 || request.as_object().is_none_or(|root| {
                     root.keys()
@@ -147,6 +192,9 @@ impl Service {
                 })
             {
                 return error("invalid_request");
+            }
+            if request["version"] != 1 {
+                return error("unsupported_version");
             }
             if !self.valid {
                 return error("state_unreadable");
@@ -166,9 +214,15 @@ impl Service {
                 }
                 let previous = self.saved.preferences.clone();
                 self.saved.preferences = preferences;
-                if self.save().is_err() {
+                if let Err(cause) = self.save() {
                     self.saved.preferences = previous;
-                    return error("state_save_failed");
+                    let mut reply = error("state_save_failed");
+                    reply["error"]["diagnostic"] = crate::failure::diagnostic(
+                        "save_state",
+                        crate::failure::Detail(&cause).to_string(),
+                        "state::Service::handle",
+                    );
+                    return reply;
                 }
             } else if request
                 .get("args")
@@ -190,8 +244,13 @@ impl Service {
                 .unwrap_or_default()
                 .as_millis() as u64;
             self.remember(&mut reply, stamp);
-            if self.save().is_err() {
+            if let Err(cause) = self.save() {
                 reply["warning"] = json!("state_save_failed");
+                reply["diagnostic"] = crate::failure::diagnostic(
+                    "save_state",
+                    crate::failure::Detail(&cause).to_string(),
+                    "state::Service::handle",
+                );
             }
         }
         reply
@@ -201,6 +260,86 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_cached_stories_are_not_forwarded_or_overwritten() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("corrupt-cache-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("state.json");
+        let bytes = br#"{"preferences":{},"cache":{"zhihu-hot-search":{"id":"zhihu-hot-search","ok":true,"stories":{"title":"invalid"}}}}"#;
+        fs::write(&path, bytes).unwrap();
+        let mut service = Service::new(Some(path.clone()));
+        let client = feeds::client();
+        let reply = service.handle(&client, br#"{"version":1,"id":"s","method":"state"}"#);
+        assert_eq!(reply["error"]["code"], "state_unreadable");
+        assert_eq!(reply["error"]["diagnostic"]["stage"], "validate_state");
+        let reply = service.handle(
+            &client,
+            br#"{"version":1,"id":"c","method":"configure","args":{"preferences":{}}}"#,
+        );
+        assert_eq!(reply["error"]["code"], "state_unreadable");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_failure_reports_cause_and_rolls_back_preferences() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("diagnostic-save-{}", std::process::id()));
+        let path = root.join("state.json");
+        let mut service = Service::new(Some(path.clone()));
+        fs::create_dir_all(&path).unwrap();
+        let reply = service.handle(&feeds::client(), br#"{"version":1,"id":"s","method":"configure","args":{"preferences":{"refresh_minutes":10}}}"#);
+        assert_eq!(reply["error"]["code"], "state_save_failed");
+        assert_eq!(reply["error"]["diagnostic"]["stage"], "save_state");
+        assert!(
+            reply["error"]["diagnostic"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("kind=io")
+        );
+        assert_eq!(service.saved.preferences.refresh_minutes, 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn state_methods_preserve_protocol_error_codes() {
+        let mut service = Service::new(None);
+        let client = feeds::client();
+        assert_eq!(
+            service.handle(&client, br#"{"version":2,"id":"s","method":"state"}"#)["error"]["code"],
+            "unsupported_version"
+        );
+        let mut oversized = br#"{"version":1,"id":"s","method":"state"}"#.to_vec();
+        oversized.resize(protocol::MAX_REQUEST_BYTES + 1, b' ');
+        assert_eq!(
+            service.handle(&client, &oversized)["error"]["code"],
+            "request_too_large"
+        );
+    }
+
+    #[test]
+    fn unreadable_state_reports_safe_cause_and_preserves_original() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("diagnostic-state-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("state.json");
+        fs::write(&path, b"secret invalid JSON").unwrap();
+        let mut service = Service::new(Some(path.clone()));
+        let reply = service.handle(
+            &feeds::client(),
+            br#"{"version":1,"id":"s","method":"state"}"#,
+        );
+        assert_eq!(reply["error"]["diagnostic"]["stage"], "parse_state");
+        assert_eq!(reply["error"]["diagnostic"]["stack"][0]["file"], "state.rs");
+        assert!(!reply.to_string().contains("secret"));
+        assert_eq!(fs::read(&path).unwrap(), b"secret invalid JSON");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn successful_fetches_report_the_same_freshness_as_the_saved_cache() {
         let mut service = Service::new(None);
